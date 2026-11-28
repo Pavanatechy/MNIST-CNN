@@ -54,12 +54,92 @@ if os.path.exists(SAMPLES_FILE):
         print(f"Note: Could not preload mnist_samples.json: {e}")
 
 
+def preprocess_base64_image(raw_base64_string):
+    """
+    Standard MNIST Preprocessing for Base64 image uploads:
+    1. Decode base64 PNG/JPEG
+    2. Convert to Grayscale
+    3. Invert if background is white (so bg is black 0, strokes are white 255)
+    4. Detect bounding box and crop empty margins
+    5. Resize to fit 20x20 box preserving aspect ratio
+    6. Center in 28x28 frame via Center of Mass (Centroid)
+    7. Normalize to [0.0, 1.0]
+    """
+    if not pillow_available:
+        raise RuntimeError("Pillow is required for server-side image processing.")
+
+    if ',' in raw_base64_string:
+        raw_base64_string = raw_base64_string.split(',', 1)[1]
+
+    image_bytes = base64.b64decode(raw_base64_string)
+    pil_img = Image.open(io.BytesIO(image_bytes)).convert('L')
+    arr = np.array(pil_img, dtype=np.float32)
+
+    # Invert if the border is predominantly light/white
+    border_pixels = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+    if np.mean(border_pixels) > 127.5:
+        arr = 255.0 - arr
+
+    # Detect bounding box of stroke pixels
+    coords = np.argwhere(arr > 25.0)
+    if len(coords) == 0:
+        return np.zeros((1, 28, 28, 1), dtype=np.float32)
+
+    min_y, min_x = coords.min(axis=0)
+    max_y, max_x = coords.max(axis=0)
+    box_w = max_x - min_x + 1
+    box_h = max_y - min_y + 1
+
+    # Scale to 20x20 preserving aspect ratio
+    if box_w > box_h:
+        scaled_w = 20
+        scaled_h = max(1, int(round((box_h / box_w) * 20)))
+    else:
+        scaled_h = 20
+        scaled_w = max(1, int(round((box_w / box_h) * 20)))
+
+    crop = arr[min_y:max_y+1, min_x:max_x+1]
+    pil_crop = Image.fromarray(crop.astype(np.uint8)).resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
+
+    # Place in initial 28x28 canvas
+    temp = np.zeros((28, 28), dtype=np.float32)
+    off_x = (28 - scaled_w) // 2
+    off_y = (28 - scaled_h) // 2
+    temp[off_y:off_y+scaled_h, off_x:off_x+scaled_w] = np.array(pil_crop, dtype=np.float32)
+
+    # Compute Center of Mass
+    total_mass = np.sum(temp)
+    if total_mass > 0:
+        y_indices, x_indices = np.indices(temp.shape)
+        cy = np.sum(y_indices * temp) / total_mass
+        cx = np.sum(x_indices * temp) / total_mass
+        shift_y = int(np.round(13.5 - cy))
+        shift_x = int(np.round(13.5 - cx))
+        shift_y = max(-4, min(4, shift_y))
+        shift_x = max(-4, min(4, shift_x))
+
+        shifted = np.zeros((28, 28), dtype=np.float32)
+        for y in range(28):
+            src_y = y - shift_y
+            if 0 <= src_y < 28:
+                for x in range(28):
+                    src_x = x - shift_x
+                    if 0 <= src_x < 28:
+                        shifted[y, x] = temp[src_y, src_x]
+        final_img = shifted
+    else:
+        final_img = temp
+
+    normalized = np.clip(final_img, 0.0, 255.0) / 255.0
+    return normalized.reshape(1, 28, 28, 1)
+
+
 @app.route('/', methods=['GET'])
 def root():
     """
     Root endpoint:
-    - Serves modern interactive frontend (index.html) for web browsers and default requests.
-    - If explicitly requested with Accept: application/json or ?format=json, returns JSON API spec.
+    - Serves interactive frontend dashboard (index.html) for web browsers and default requests.
+    - If requested with Accept: application/json or ?format=json, returns JSON API specification.
     """
     if request.headers.get('Accept') == 'application/json' or request.args.get('format') == 'json':
         return jsonify({
@@ -79,7 +159,7 @@ def root():
                 'method': 'POST',
                 'content_type': 'application/json',
                 'body_schema': {
-                    'image': '28x28 2D list of pixel values (0-255 or 0.0-1.0), 784-element 1D list, or base64 data URI'
+                    'image': '28x28 2D list of pixel values (0.0-1.0 or 0-255), 784-element 1D list, or base64 data URI'
                 }
             }
         }), 200
@@ -137,7 +217,7 @@ def predict():
     """
     Prediction endpoint:
     Accepts:
-      - 28x28 2D list of numbers
+      - 28x28 2D list of numbers (normalized 0.0-1.0 or 0-255)
       - 784-element 1D list of numbers
       - Base64 image string (data:image/png;base64,... or raw base64)
     Runs CNN inference and returns predicted digit, confidence, all 10 class probabilities, and latency.
@@ -159,40 +239,17 @@ def predict():
 
     raw_image = data['image']
 
-    # 3. Handle base64 image strings if provided
+    # 3. Handle Base64 image input
     if isinstance(raw_image, str):
-        if not pillow_available:
-            return jsonify({
-                'error': 'Internal Server Error',
-                'message': 'Pillow is required for server-side base64 image decoding.'
-            }), 500
-
         try:
-            base64_data = raw_image
-            if ',' in base64_data:
-                base64_data = base64_data.split(',', 1)[1]
-            image_bytes = base64.b64decode(base64_data)
-            pil_img = Image.open(io.BytesIO(image_bytes)).convert('L')
-            if pil_img.size != (28, 28):
-                pil_img = pil_img.resize((28, 28), Image.Resampling.LANCZOS)
-            img_array = np.array(pil_img, dtype=np.float32)
-
-            # Invert if the image has a predominantly white background (like canvas default)
-            # MNIST expects black background (0) and white stroke (255)
-            border_mean = np.mean([
-                img_array[0, :], img_array[-1, :],
-                img_array[:, 0], img_array[:, -1]
-            ])
-            if border_mean > 127.5:
-                img_array = 255.0 - img_array
-
+            img = preprocess_base64_image(raw_image)
         except Exception as e:
             return jsonify({
                 'error': 'Bad Request',
-                'message': f"Failed to process base64 image string: {str(e)}"
+                'message': f"Failed to process base64 image: {str(e)}"
             }), 400
     else:
-        # 4. Validate and parse numeric array data
+        # 4. Handle Numeric Array input (28x28 2D or 784 1D)
         try:
             img_array = np.array(raw_image, dtype=np.float32)
         except (ValueError, TypeError) as e:
@@ -201,36 +258,37 @@ def predict():
                 'message': f"Invalid image data: could not parse numeric values. Details: {str(e)}"
             }), 400
 
-    # 5. Check for NaN or Infinite values
-    if np.isnan(img_array).any() or np.isinf(img_array).any():
-        return jsonify({
-            'error': 'Bad Request',
-            'message': 'Image data contains NaN or Infinite values.'
-        }), 400
+        # Check for NaN or Infinite values
+        if np.isnan(img_array).any() or np.isinf(img_array).any():
+            return jsonify({
+                'error': 'Bad Request',
+                'message': 'Image data contains NaN or Infinite values.'
+            }), 400
 
-    # 6. Validate image dimensions (expected 28x28 = 784 pixels)
-    if img_array.size != 784:
-        return jsonify({
-            'error': 'Bad Request',
-            'message': (
-                f"Invalid image dimensions. Expected 28x28 (784 pixels), "
-                f"but received array with size {img_array.size} and shape {list(img_array.shape)}."
-            )
-        }), 400
+        # Validate total pixel count
+        if img_array.size != 784:
+            return jsonify({
+                'error': 'Bad Request',
+                'message': (
+                    f"Invalid image dimensions. Expected 28x28 (784 pixels), "
+                    f"but received array with size {img_array.size} and shape {list(img_array.shape)}."
+                )
+            }), 400
 
-    try:
-        img = img_array.reshape(1, 28, 28, 1)
-    except ValueError as e:
-        return jsonify({
-            'error': 'Bad Request',
-            'message': f"Could not reshape input to (1, 28, 28, 1): {str(e)}"
-        }), 400
+        try:
+            img = img_array.reshape(1, 28, 28, 1)
+        except ValueError as e:
+            return jsonify({
+                'error': 'Bad Request',
+                'message': f"Could not reshape input to (1, 28, 28, 1): {str(e)}"
+            }), 400
 
-    # 7. Normalize pixel values to [0.0, 1.0] if in [0, 255] range
-    if np.max(img) > 1.0:
-        img = img / 255.0
+        # 5. Normalization: Only divide by 255 if values are in [0, 255] range.
+        # If already normalized in [0.0, 1.0], keep as is (prevents double normalization).
+        if np.max(img) > 1.0:
+            img = img / 255.0
 
-    # 8. Execute inference and benchmark latency
+    # 6. Execute CNN inference and benchmark latency
     start_time = time.perf_counter()
     probs_tensor = model(img, training=False)
     probs = probs_tensor.numpy()[0]

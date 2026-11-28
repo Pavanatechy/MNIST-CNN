@@ -1,6 +1,6 @@
 /**
  * MNIST AI - Handwritten Digit Recognition System
- * Interactive Frontend Controller
+ * Interactive Frontend Controller & Center-of-Mass Preprocessing Engine
  * Connects Canvas Drawing with Flask / TensorFlow Backend
  */
 
@@ -14,13 +14,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const clearBtn = document.getElementById('clearBtn');
     const predictBtn = document.getElementById('predictBtn');
     const predictBtnText = document.getElementById('predictBtnText');
+    const emptyDrawingAlert = document.getElementById('emptyDrawingAlert');
+    const strokeBtns = document.querySelectorAll('.stroke-btn');
 
+    // Debugging Inspector Elements
+    const debugCentroid = document.getElementById('debugCentroid');
+    const debugShift = document.getElementById('debugShift');
+    const debugBBox = document.getElementById('debugBBox');
+    const debugActivePx = document.getElementById('debugActivePx');
+
+    // Prediction Result Elements
     const predictedDigitEl = document.getElementById('predictedDigit');
     const confidenceValueEl = document.getElementById('confidenceValue');
     const inferenceValueEl = document.getElementById('inferenceValue');
     const classificationStatusEl = document.getElementById('classificationStatus');
     const predictionBadgeEl = document.getElementById('predictionBadge');
 
+    // API Health Elements
     const apiStatusBadge = document.getElementById('apiStatusBadge');
     const fullApiStatus = document.getElementById('fullApiStatus');
     const fullApiStatusText = document.getElementById('fullApiStatusText');
@@ -28,40 +38,61 @@ document.addEventListener('DOMContentLoaded', () => {
     const refreshHealthBtn = document.getElementById('refreshHealthBtn');
     const toastEl = document.getElementById('toastNotification');
 
-    // Canvas Contexts
+    // Canvas 2D Contexts
     const ctx = drawingCanvas.getContext('2d');
     const prevCtx = previewCanvas.getContext('2d');
 
     // State Variables
     let isDrawing = false;
     let hasDrawn = false;
+    let currentLineWidth = 24; // Default 24px optimal for 280x280 downscaling to MNIST
     let chartInstance = null;
     let lastX = 0;
     let lastY = 0;
 
     // -------------------------------------------------------------------------
-    // 2. Canvas Initialization & High-DPI Setup
+    // 2. Stroke Width Selector
+    // -------------------------------------------------------------------------
+    strokeBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            strokeBtns.forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            currentLineWidth = parseInt(btn.getAttribute('data-width'), 10) || 24;
+            ctx.lineWidth = currentLineWidth;
+        });
+    });
+
+    // -------------------------------------------------------------------------
+    // 3. Canvas Initialization
     // -------------------------------------------------------------------------
     function initCanvas() {
+        // Pure white background
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, drawingCanvas.width, drawingCanvas.height);
-        ctx.lineWidth = 20;
+        ctx.lineWidth = currentLineWidth;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.strokeStyle = '#000000';
 
-        // Clear preview canvas
+        // Pure black preview canvas
         prevCtx.fillStyle = '#000000';
         prevCtx.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
 
         hasDrawn = false;
         if (canvasOverlay) canvasOverlay.style.opacity = '0.45';
+        if (emptyDrawingAlert) emptyDrawingAlert.style.display = 'none';
+
+        // Reset debug telemetry
+        if (debugCentroid) debugCentroid.textContent = '(13.5, 13.5)';
+        if (debugShift) debugShift.textContent = '(0, 0)';
+        if (debugBBox) debugBBox.textContent = '0 × 0 px';
+        if (debugActivePx) debugActivePx.textContent = '0 px';
     }
 
     initCanvas();
 
     // -------------------------------------------------------------------------
-    // 3. Coordinate Helper (Mouse & Touch)
+    // 4. Coordinate Helper (Mouse & Touch)
     // -------------------------------------------------------------------------
     function getCanvasCoordinates(e) {
         const rect = drawingCanvas.getBoundingClientRect();
@@ -83,22 +114,25 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Drawing Event Listeners (Mouse & Touch)
+    // 5. Drawing Event Listeners (Mouse & Touch)
     // -------------------------------------------------------------------------
     function startDrawing(e) {
         e.preventDefault();
         isDrawing = true;
         hasDrawn = true;
         if (canvasOverlay) canvasOverlay.style.opacity = '0';
+        if (emptyDrawingAlert) emptyDrawingAlert.style.display = 'none';
 
         const coords = getCanvasCoordinates(e);
         lastX = coords.x;
         lastY = coords.y;
 
+        // Draw initial smooth dot at point of contact
         ctx.beginPath();
         ctx.arc(lastX, lastY, ctx.lineWidth / 2, 0, Math.PI * 2);
         ctx.fillStyle = '#000000';
         ctx.fill();
+
         ctx.beginPath();
         ctx.moveTo(lastX, lastY);
     }
@@ -118,7 +152,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function stopDrawing() {
         if (isDrawing) {
             isDrawing = false;
-            ctx.closePath();
+            // NOTE: Do NOT call ctx.closePath() here as it causes straight connecting lines on multi-stroke digits!
             updateLivePreview();
         }
     }
@@ -129,14 +163,14 @@ document.addEventListener('DOMContentLoaded', () => {
     window.addEventListener('mouseup', stopDrawing);
     drawingCanvas.addEventListener('mouseleave', stopDrawing);
 
-    // Touch Events (Mobile/Tablet Support)
+    // Touch Events (Mobile / Tablet Support)
     drawingCanvas.addEventListener('touchstart', startDrawing, { passive: false });
     drawingCanvas.addEventListener('touchmove', draw, { passive: false });
     drawingCanvas.addEventListener('touchend', stopDrawing);
     drawingCanvas.addEventListener('touchcancel', stopDrawing);
 
     // -------------------------------------------------------------------------
-    // 5. Canvas Controls (Clear & Reset)
+    // 6. Canvas Controls (Clear & Reset)
     // -------------------------------------------------------------------------
     clearBtn.addEventListener('click', () => {
         initCanvas();
@@ -163,36 +197,38 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Preprocessing Pipeline: Canvas (280x280) -> MNIST (28x28 Normalized)
+    // 7. Canonical MNIST Preprocessing Pipeline with Center of Mass (Centroid)
     // -------------------------------------------------------------------------
     /**
-     * Converts the 280x280 white canvas with black strokes into a 28x28
-     * grayscale matrix adhering to the exact MNIST dataset standard:
-     * - Isolated bounding box of the stroke
-     * - Scaled to fit a 20x20 bounding box (preserving aspect ratio)
-     * - Centered in a 28x28 frame
-     * - Inverted to black background (0.0) with white stroke (1.0)
+     * Canonical MNIST Preprocessing Engine:
+     * 1. Reads 280x280 white canvas with black strokes
+     * 2. Inverts colors: white canvas (255) -> black (0), dark strokes -> white (255)
+     * 3. Detects stroke bounding box (removes empty margins)
+     * 4. Fits within 20x20 box preserving original aspect ratio
+     * 5. Scales with anti-aliasing interpolation
+     * 6. Places inside a 28x28 black canvas
+     * 7. Computes Center of Mass (Centroid) and shifts so centroid is at (13.5, 13.5)
+     * 8. Normalizes pixel values strictly to [0.0, 1.0]
      */
     function preprocessCanvas() {
-        const rawData = ctx.getImageData(0, 0, drawingCanvas.width, drawingCanvas.height);
-        const data = rawData.data;
+        const rawData = ctx.getImageData(0, 0, drawingCanvas.width, drawingCanvas.height).data;
 
         let minX = drawingCanvas.width, minY = drawingCanvas.height;
         let maxX = 0, maxY = 0;
-        let nonWhitePixels = 0;
+        let activePixels = 0;
 
         // Step 1: Detect bounding box of non-white (drawn) strokes
         for (let y = 0; y < drawingCanvas.height; y++) {
             for (let x = 0; x < drawingCanvas.width; x++) {
                 const idx = (y * drawingCanvas.width + x) * 4;
-                const r = data[idx];
-                const g = data[idx + 1];
-                const b = data[idx + 2];
+                const r = rawData[idx];
+                const g = rawData[idx + 1];
+                const b = rawData[idx + 2];
                 // Invert intensity: 0 is white canvas, 255 is dark stroke
-                const strokeIntensity = 255 - ((r + g + b) / 3);
+                const strokeIntensity = 255 - Math.round((r + g + b) / 3);
 
-                if (strokeIntensity > 30) {
-                    nonWhitePixels++;
+                if (strokeIntensity > 25) {
+                    activePixels++;
                     if (x < minX) minX = x;
                     if (x > maxX) maxX = x;
                     if (y < minY) minY = y;
@@ -202,14 +238,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // Check if canvas is virtually blank
-        if (nonWhitePixels < 40 || maxX < minX || maxY < minY) {
+        if (activePixels < 30 || maxX < minX || maxY < minY) {
             return null;
         }
 
         const boxWidth = maxX - minX + 1;
         const boxHeight = maxY - minY + 1;
 
-        // Step 2: Fit within a 20x20 box preserving aspect ratio (standard MNIST)
+        // Step 2: Fit within a 20x20 box preserving aspect ratio (canonical MNIST standard)
         let scaledW, scaledH;
         if (boxWidth > boxHeight) {
             scaledW = 20;
@@ -219,73 +255,136 @@ document.addEventListener('DOMContentLoaded', () => {
             scaledW = Math.max(1, Math.round((boxWidth / boxHeight) * 20));
         }
 
-        // Crop the stroke to a temporary canvas
+        // Step 3: Crop stroke into offscreen canvas
         const cropCanvas = document.createElement('canvas');
         cropCanvas.width = boxWidth;
         cropCanvas.height = boxHeight;
         const cropCtx = cropCanvas.getContext('2d');
         cropCtx.drawImage(drawingCanvas, minX, minY, boxWidth, boxHeight, 0, 0, boxWidth, boxHeight);
 
-        // Scaled helper canvas for anti-aliased downsampling
+        // Step 4: Scale down into 20x20 box with high-quality smoothing
         const scaledCanvas = document.createElement('canvas');
         scaledCanvas.width = scaledW;
         scaledCanvas.height = scaledH;
         const scaledCtx = scaledCanvas.getContext('2d');
+        scaledCtx.imageSmoothingEnabled = true;
+        scaledCtx.imageSmoothingQuality = 'high';
         scaledCtx.drawImage(cropCanvas, 0, 0, boxWidth, boxHeight, 0, 0, scaledW, scaledH);
 
-        // Step 3: Draw centered into a 28x28 black canvas
-        const mnistCanvas = document.createElement('canvas');
-        mnistCanvas.width = 28;
-        mnistCanvas.height = 28;
-        const mCtx = mnistCanvas.getContext('2d');
+        // Step 5: Place inverted stroke onto temporary 28x28 black canvas
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = 28;
+        tempCanvas.height = 28;
+        const tCtx = tempCanvas.getContext('2d');
 
         // Black background
-        mCtx.fillStyle = '#000000';
-        mCtx.fillRect(0, 0, 28, 28);
+        tCtx.fillStyle = '#000000';
+        tCtx.fillRect(0, 0, 28, 28);
 
-        // Center coordinates inside 28x28 frame
-        const offsetX = Math.round((28 - scaledW) / 2);
-        const offsetY = Math.round((28 - scaledH) / 2);
+        // Initial geometric center
+        const initialOffX = Math.round((28 - scaledW) / 2);
+        const initialOffY = Math.round((28 - scaledH) / 2);
 
-        // Read cropped pixels and invert them (white stroke on black background)
-        const scaledData = scaledCtx.getImageData(0, 0, scaledW, scaledH);
-        const mData = mCtx.createImageData(scaledW, scaledH);
+        const scaledData = scaledCtx.getImageData(0, 0, scaledW, scaledH).data;
+        const invData = tCtx.createImageData(scaledW, scaledH);
 
-        for (let i = 0; i < scaledData.data.length; i += 4) {
-            const r = scaledData.data[i];
-            const g = scaledData.data[i + 1];
-            const b = scaledData.data[i + 2];
-            // Stroke intensity: darker original pixel becomes brighter white
+        for (let i = 0; i < scaledData.length; i += 4) {
+            const r = scaledData[i];
+            const g = scaledData[i + 1];
+            const b = scaledData[i + 2];
+            // Invert: white canvas background -> black (0), black strokes -> white (255)
             const strokeVal = Math.min(255, Math.max(0, 255 - Math.round((r + g + b) / 3)));
-            
-            mData.data[i] = strokeVal;
-            mData.data[i + 1] = strokeVal;
-            mData.data[i + 2] = strokeVal;
-            mData.data[i + 3] = 255;
+            invData.data[i] = strokeVal;
+            invData.data[i + 1] = strokeVal;
+            invData.data[i + 2] = strokeVal;
+            invData.data[i + 3] = 255;
         }
 
-        // Put inverted stroke onto 28x28 canvas
-        mCtx.putImageData(mData, offsetX, offsetY);
+        tCtx.putImageData(invData, initialOffX, initialOffY);
 
-        // Update the visible 28x28 AI Vision Preview canvas
-        prevCtx.drawImage(mnistCanvas, 0, 0);
-
-        // Step 4: Extract 28x28 matrix normalized to [0.0, 1.0]
-        const finalImgData = mCtx.getImageData(0, 0, 28, 28).data;
-        const matrix = [];
+        // Step 6: Extract 28x28 intensity matrix and compute Center of Mass (Centroid)
+        const tImgData = tCtx.getImageData(0, 0, 28, 28).data;
+        const grid = [];
+        let totalMass = 0;
+        let sumX = 0;
+        let sumY = 0;
 
         for (let y = 0; y < 28; y++) {
             const row = [];
             for (let x = 0; x < 28; x++) {
                 const idx = (y * 28 + x) * 4;
-                // Grayscale intensity normalized to 0.0 - 1.0
-                const val = finalImgData[idx] / 255.0;
-                row.push(Number(val.toFixed(4)));
+                const val = tImgData[idx]; // 0 to 255
+                row.push(val);
+                if (val > 0) {
+                    totalMass += val;
+                    sumX += x * val;
+                    sumY += y * val;
+                }
             }
-            matrix.push(row);
+            grid.push(row);
         }
 
-        return matrix;
+        // Calculate Center of Mass shift to target (13.5, 13.5)
+        let cx = 13.5;
+        let cy = 13.5;
+        let shiftX = 0;
+        let shiftY = 0;
+
+        if (totalMass > 0) {
+            cx = sumX / totalMass;
+            cy = sumY / totalMass;
+
+            shiftX = Math.round(13.5 - cx);
+            shiftY = Math.round(13.5 - cy);
+
+            // Clamp shift to [-4, 4] to prevent clipping stroke outside frame
+            shiftX = Math.max(-4, Math.min(4, shiftX));
+            shiftY = Math.max(-4, Math.min(4, shiftY));
+        }
+
+        // Step 7: Apply Centroid Shift & Normalize to [0.0, 1.0]
+        const finalMatrix = [];
+        const finalImgData = prevCtx.createImageData(28, 28);
+        let finalActiveMass = 0;
+
+        for (let y = 0; y < 28; y++) {
+            const row = [];
+            const srcY = y - shiftY;
+
+            for (let x = 0; x < 28; x++) {
+                const srcX = x - shiftX;
+                let val = 0;
+
+                if (srcY >= 0 && srcY < 28 && srcX >= 0 && srcX < 28) {
+                    val = grid[srcY][srcX];
+                }
+
+                if (val > 20) finalActiveMass++;
+
+                // Normalized float [0.0, 1.0]
+                const normVal = Number((val / 255.0).toFixed(4));
+                row.push(normVal);
+
+                // Render into visible preview canvas
+                const pIdx = (y * 28 + x) * 4;
+                finalImgData.data[pIdx] = val;
+                finalImgData.data[pIdx + 1] = val;
+                finalImgData.data[pIdx + 2] = val;
+                finalImgData.data[pIdx + 3] = 255;
+            }
+            finalMatrix.push(row);
+        }
+
+        // Update the 28x28 preview canvas
+        prevCtx.putImageData(finalImgData, 0, 0);
+
+        // Step 8: Update Debugging Inspector Telemetry
+        if (debugCentroid) debugCentroid.textContent = `(${cx.toFixed(1)}, ${cy.toFixed(1)})`;
+        if (debugShift) debugShift.textContent = `(${shiftX >= 0 ? '+' : ''}${shiftX}, ${shiftY >= 0 ? '+' : ''}${shiftY})`;
+        if (debugBBox) debugBBox.textContent = `${boxWidth} × ${boxHeight} px`;
+        if (debugActivePx) debugActivePx.textContent = `${finalActiveMass} px`;
+
+        return finalMatrix;
     }
 
     function updateLivePreview() {
@@ -293,7 +392,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Prediction Trigger & API Handler
+    // 8. Prediction Trigger & API Handler
     // -------------------------------------------------------------------------
     predictBtn.addEventListener('click', () => {
         executePrediction();
@@ -303,9 +402,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const matrix = preprocessCanvas();
 
         if (!matrix) {
-            showToast('Please draw a digit before predicting.', 'warning');
+            if (emptyDrawingAlert) emptyDrawingAlert.style.display = 'flex';
+            showToast('Canvas is empty. Draw a digit (0–9) before predicting.', 'warning');
             return;
         }
+
+        if (emptyDrawingAlert) emptyDrawingAlert.style.display = 'none';
 
         setPredictLoading(true);
         const startTime = performance.now();
@@ -329,13 +431,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const data = await response.json();
             renderPredictionResults(data, roundtripMs);
-            showToast(`Predicted digit ${data.prediction} (${(data.confidence * 100).toFixed(1)}%)`, 'success');
+            showToast(`Recognized Digit: ${data.prediction} (${(data.confidence * 100).toFixed(1)}%)`, 'success');
 
         } catch (error) {
             console.error('Prediction API Error:', error);
             showToast(`Prediction failed: ${error.message}`, 'error');
             predictionBadgeEl.textContent = 'Error';
             predictionBadgeEl.className = 'status-pill status-warning';
+            classificationStatusEl.textContent = `Error: ${error.message}`;
+            classificationStatusEl.className = 'meta-value text-danger font-bold';
         } finally {
             setPredictLoading(false);
         }
@@ -359,10 +463,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const inferenceMs = data.inference_ms;
         const allProbs = data.all_probs;
 
-        // Display Predicted Digit with animation
+        // Display Predicted Digit with pop-in animation
         predictedDigitEl.textContent = digit;
         predictedDigitEl.classList.remove('highlight-anim');
-        void predictedDigitEl.offsetWidth; // Trigger reflow
+        void predictedDigitEl.offsetWidth; // Reflow
         predictedDigitEl.classList.add('highlight-anim');
 
         // Confidence
@@ -394,7 +498,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // -------------------------------------------------------------------------
-    // 8. Probability Visualization (Chart.js + Accessible CSS Fallback)
+    // 9. Probability Visualization (Chart.js + Accessible CSS Fallback)
     // -------------------------------------------------------------------------
     function initProbabilityChart() {
         const chartCanvas = document.getElementById('probabilityChart');
@@ -430,7 +534,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 responsive: true,
                 maintainAspectRatio: false,
                 animation: {
-                    duration: 400,
+                    duration: 350,
                     easing: 'easeOutQuart'
                 },
                 plugins: {
@@ -517,7 +621,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initProbabilityChart();
 
     // -------------------------------------------------------------------------
-    // 9. Sample Testing Gallery (MNIST Real Samples 0-9)
+    // 10. Sample Testing Gallery (MNIST Real Samples 0-9)
     // -------------------------------------------------------------------------
     function initSampleGallery() {
         if (!window.MNIST_SAMPLES) return;
@@ -558,7 +662,6 @@ document.addEventListener('DOMContentLoaded', () => {
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, drawingCanvas.width, drawingCanvas.height);
 
-        // Draw the digit enlarged with anti-aliasing
         const tempCanvas = document.createElement('canvas');
         tempCanvas.width = 28;
         tempCanvas.height = 28;
@@ -569,7 +672,6 @@ document.addEventListener('DOMContentLoaded', () => {
             for (let x = 0; x < 28; x++) {
                 const idx = (y * 28 + x) * 4;
                 const strokeIntensity = sample28[y][x]; // 0 (bg) to 255 (digit)
-                // Invert for white drawing canvas: 255 - strokeIntensity
                 const canvasPixel = 255 - strokeIntensity;
                 tImgData.data[idx] = canvasPixel;
                 tImgData.data[idx + 1] = canvasPixel;
@@ -579,34 +681,21 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         tCtx.putImageData(tImgData, 0, 0);
 
-        // Scale up to 280x280 on main drawing canvas
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(tempCanvas, 0, 0, 280, 280);
 
-        // 2. Render onto 28x28 preview canvas (white on black)
-        prevCtx.fillStyle = '#000000';
-        prevCtx.fillRect(0, 0, 28, 28);
-        const pImgData = prevCtx.createImageData(28, 28);
-        for (let y = 0; y < 28; y++) {
-            for (let x = 0; x < 28; x++) {
-                const idx = (y * 28 + x) * 4;
-                const val = sample28[y][x];
-                pImgData.data[idx] = val;
-                pImgData.data[idx + 1] = val;
-                pImgData.data[idx + 2] = val;
-                pImgData.data[idx + 3] = 255;
-            }
-        }
-        prevCtx.putImageData(pImgData, 0, 0);
-
-        // Hide canvas overlay
+        // Hide overlay & alert
         if (canvasOverlay) canvasOverlay.style.opacity = '0';
+        if (emptyDrawingAlert) emptyDrawingAlert.style.display = 'none';
         hasDrawn = true;
 
-        // 3. Normalize to [0.0, 1.0] and send directly to /predict
-        const normalizedMatrix = sample28.map(row => row.map(val => Number((val / 255.0).toFixed(4))));
-        sendSamplePrediction(normalizedMatrix, digit);
+        // Run full preprocessing to update preview and telemetry
+        const matrix = preprocessCanvas();
+
+        if (matrix) {
+            sendSamplePrediction(matrix, digit);
+        }
 
         // Smooth scroll to studio to view results
         document.getElementById('studio').scrollIntoView({ behavior: 'smooth' });
@@ -648,7 +737,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initSampleGallery();
 
     // -------------------------------------------------------------------------
-    // 10. API Health & Status Polling
+    // 11. API Health & Status Polling
     // -------------------------------------------------------------------------
     async function checkApiHealth() {
         const pingStart = performance.now();
@@ -709,7 +798,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setInterval(checkApiHealth, 30000);
 
     // -------------------------------------------------------------------------
-    // 11. Toast Notifications Utility
+    // 12. Toast Notifications Utility
     // -------------------------------------------------------------------------
     let toastTimeout = null;
     function showToast(message, type = 'info') {

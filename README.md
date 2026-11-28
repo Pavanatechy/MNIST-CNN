@@ -103,20 +103,24 @@ The frontend and backend collaborate through a 4-step pipeline:
                       │
                       ▼
 [Step 1: Bounding Box Detection]
-  Scans pixel intensity (255 - grayscale) to find min/max X and Y coordinates.
+  Scans pixel intensity (255 - grayscale) to isolate the drawn digit and eliminate empty margins.
                       │
                       ▼
-[Step 2: Aspect-Ratio Preserving Scaling]
-  Fits the extracted stroke bounding box into a 20×20 pixel region.
+[Step 2: Aspect-Ratio Preserving 20×20 Scaling]
+  Fits the extracted stroke bounding box into a 20×20 pixel region with anti-aliasing.
                       │
                       ▼
-[Step 3: Centering & Inversion in 28×28 Canvas]
-  Places the 20×20 digit at the geometric center of a 28×28 black canvas.
-  Inverts pixel intensity: Canvas White (255) -> 0.0, Black Stroke (0) -> 1.0.
+[Step 3: Initial 28×28 Inversion]
+  Places stroke into a 28×28 black canvas. White (255) -> 0.0, Black (0) -> 1.0.
                       │
                       ▼
-[Step 4: Inference Execution]
-  Tensor shaped to (1, 28, 28, 1), passed to CNN model(img, training=False).
+[Step 4: Center of Mass (Centroid) Alignment]
+  Calculates center of mass (Cx, Cy) across active pixels.
+  Translates the digit matrix so its centroid lands exactly at (13.5, 13.5), matching canonical MNIST.
+                      │
+                      ▼
+[Step 5: Single-Pass Normalization & Inference]
+  Normalized strictly to [0.0, 1.0], reshaped to (1, 28, 28, 1), and passed to the CNN.
 ```
 
 ---

@@ -145,6 +145,26 @@
                         </div>
                     </div>
 
+                    <!-- Stroke Size Selector -->
+                    <div class="stroke-selector">
+                        <span class="stroke-label">Pen Width:</span>
+                        <div class="stroke-buttons">
+                            <button type="button" class="stroke-btn" data-width="20" title="Fine Stroke">20px</button>
+                            <button type="button" class="stroke-btn active" data-width="24" title="Standard Stroke (Recommended)">24px</button>
+                            <button type="button" class="stroke-btn" data-width="28" title="Bold Stroke">28px</button>
+                        </div>
+                    </div>
+
+                    <!-- Empty Canvas Alert Message -->
+                    <div id="emptyDrawingAlert" class="empty-drawing-alert" style="display: none;">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <line x1="12" y1="8" x2="12" y2="12"></line>
+                            <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                        </svg>
+                        <span>Canvas is empty. Draw a digit (0–9) before predicting.</span>
+                    </div>
+
                     <!-- Drawing Controls -->
                     <div class="canvas-controls">
                         <button id="predictBtn" class="btn btn-primary btn-block">
@@ -155,15 +175,42 @@
                         </button>
                     </div>
 
-                    <!-- Preprocessing Pipeline Info & Preview -->
+                    <!-- Debugging & Preprocessing Inspector -->
                     <div class="preprocessing-card">
-                        <div class="pre-info">
-                            <span class="pre-title">Model Input Preprocessing</span>
-                            <span class="pre-desc">Downscaled, inverted & centered to 28×28 grayscale</span>
+                        <div class="pre-header">
+                            <div>
+                                <span class="pre-title">Preprocessing Inspector</span>
+                                <span class="pre-desc">28×28 Inverted Matrix • Center of Mass Aligned</span>
+                            </div>
+                            <span class="badge-tag">Debug View</span>
                         </div>
-                        <div class="preview-box" title="28x28 normalized MNIST input fed to the CNN model">
-                            <canvas id="previewCanvas" width="28" height="28" class="preview-canvas"></canvas>
-                            <span class="preview-tag">28×28 AI Vision</span>
+                        <div class="inspector-body">
+                            <div class="preview-box" title="Final 28x28 normalized MNIST input fed to the CNN model (Center of Mass positioned at 13.5, 13.5)">
+                                <div class="canvas-crosshair-wrap">
+                                    <canvas id="previewCanvas" width="28" height="28" class="preview-canvas"></canvas>
+                                    <div class="crosshair crosshair-h"></div>
+                                    <div class="crosshair crosshair-v"></div>
+                                </div>
+                                <span class="preview-tag">28×28 Input (AI Vision)</span>
+                            </div>
+                            <div class="inspector-telemetry">
+                                <div class="telemetry-row">
+                                    <span>Center of Mass:</span>
+                                    <strong id="debugCentroid">(13.5, 13.5)</strong>
+                                </div>
+                                <div class="telemetry-row">
+                                    <span>Centering Shift:</span>
+                                    <strong id="debugShift">(0, 0)</strong>
+                                </div>
+                                <div class="telemetry-row">
+                                    <span>Bounding Box:</span>
+                                    <strong id="debugBBox">0 × 0 px</strong>
+                                </div>
+                                <div class="telemetry-row">
+                                    <span>Active Mass:</span>
+                                    <strong id="debugActivePx">0 px</strong>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </div>
